@@ -190,6 +190,7 @@ function Wait-Ssh([string]$ip) {
 # --- Cleanup: everything tagged Project=vt-bench in the region ------------------------------------
 function Invoke-Cleanup {
   Say "Cleaning up all '$Tag' resources in $script:Region ..."
+  $left = @()
   $res = Invoke-Aws @('ec2', 'describe-instances', '--filters', "Name=tag:Project,Values=$Tag",
                'Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down')
   $ids = @($res.Reservations | ForEach-Object { $_.Instances } | ForEach-Object { $_.InstanceId })
@@ -206,19 +207,26 @@ function Invoke-Cleanup {
       if ($LASTEXITCODE -eq 0) { break }
       Start-Sleep -Seconds 10
     }
+    if ($LASTEXITCODE -ne 0) { $left += "security group $($g.GroupId)" }
   }
   $pgs = Invoke-Aws @('ec2', 'describe-placement-groups', '--filters', "Name=tag:Project,Values=$Tag")
   foreach ($g in @($pgs.PlacementGroups)) {
     Say "  deleting placement group $($g.GroupName)"
     Invoke-Aws @('ec2', 'delete-placement-group', '--group-name', $g.GroupName) -AllowFail | Out-Null
+    if ($LASTEXITCODE -ne 0) { $left += "placement group $($g.GroupName)" }
   }
   $keys = Invoke-Aws @('ec2', 'describe-key-pairs', '--filters', "Name=tag:Project,Values=$Tag")
   foreach ($k in @($keys.KeyPairs)) {
     Say "  deleting key pair $($k.KeyName)"
-    Invoke-Aws @('ec2', 'delete-key-pair', '--key-id', $k.KeyPairId) -AllowFail | Out-Null
+    Invoke-Aws @('ec2', 'delete-key-pair', '--key-pair-id', $k.KeyPairId) -AllowFail | Out-Null
+    if ($LASTEXITCODE -ne 0) { $left += "key pair $($k.KeyName)" }
   }
   Remove-Item -Force -ErrorAction SilentlyContinue $StateFile, $KeyFile, $KnownHosts, (Join-Path $StateDir 'repo.tgz')
-  Say 'Cleanup done: no vt-bench instances, disks, security groups, placement groups or keys are left.'
+  if ($left.Count) {
+    Write-Host "Cleanup could not delete: $($left -join ', '). Instances are gone; delete these in the EC2 console (they cost nothing)." -ForegroundColor Yellow
+  } else {
+    Say 'Cleanup done: no vt-bench instances, disks, security groups, placement groups or keys are left.'
+  }
 }
 
 # --- Start -------------------------------------------------------------------------------------------
@@ -339,7 +347,7 @@ function Invoke-Start {
         ScpTo $h.Ip $tgz 'repo.tgz'
         ScpTo $h.Ip $envFile 'matrix.env'
         # Unpack, and strip CRLF from text files in case the Windows checkout converted them.
-        Invoke-Ssh $h.Ip ("rm -rf ~/bench && mkdir ~/bench && tar -xzf repo.tgz -C ~/bench && rm repo.tgz && " +
+        Invoke-Ssh $h.Ip ("rm -rf ~/bench && mkdir ~/bench && tar -xzf repo.tgz -C ~/bench --warning=no-unknown-keyword && rm repo.tgz && " +
                    "grep -rlIZ --exclude-dir=.git `$'\r' ~/bench ~/matrix.env | xargs -0 -r sed -i 's/\r`$//'") | Out-Null
         $log = Join-Path $StateDir "setup-$($h.Role)-$($e.Pair).log"
         $procs += [pscustomobject]@{ Name = "$($h.Role) $($e.Pair)"; Log = $log

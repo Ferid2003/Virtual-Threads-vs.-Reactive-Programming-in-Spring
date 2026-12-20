@@ -35,7 +35,9 @@ git config core.fileMode false # the repo was packed on Windows, which has no ex
 chmod +x load/*.sh aws/remote/*.sh
 
 export HOST_UID=$(id -u) HOST_GID=$(id -g)
-dc() { sudo --preserve-env docker compose -f docker/docker-compose.yml "$@"; }
+# sudo -H: Docker's per-user state (~/.docker/buildx) must not end up owned by root, or the later builds
+# that load/run.sh runs as this user fail with "permission denied" on its lock file.
+dc() { sudo -H --preserve-env=JDK,HOST_UID,HOST_GID docker compose -f docker/docker-compose.yml "$@"; }
 if [[ $role == sut ]]; then
   for j in $JDKS; do JDK=$j dc build -q mvc-platform webflux; done
 else
@@ -55,4 +57,5 @@ else
   dc build -q stub-service
   dc pull -q postgres
 fi
+[[ -d $HOME/.docker ]] && sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker" # belt and braces
 echo "setup $role done: $(docker --version 2>/dev/null || sudo docker --version), $(command -v k6 >/dev/null && k6 version | head -1)"
