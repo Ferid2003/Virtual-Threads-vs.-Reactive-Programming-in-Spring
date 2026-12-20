@@ -162,8 +162,19 @@ function Start-Ssh([string]$ip, [string]$cmd, [string]$log) {
 function Protect-KeyFile {
   if ($OnWindows) {
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    Invoke-Native 'icacls' @($KeyFile, '/inheritance:r', '/grant:r', "${me}:(R)") | Out-Null
+    # Only you, with full control: OpenSSH accepts it, and the file can still be deleted afterwards.
+    Invoke-Native 'icacls' @($KeyFile, '/inheritance:r', '/grant:r', "${me}:(F)") | Out-Null
   } else { chmod 600 $KeyFile }
+}
+
+# Deletes the local key, also one left read-only by an older version of this script.
+function Remove-KeyFile {
+  if (-not (Test-Path $KeyFile)) { return }
+  if ($OnWindows) {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    Invoke-Native 'icacls' @($KeyFile, '/grant:r', "${me}:(F)") -AllowFail | Out-Null
+  }
+  Remove-Item -Force $KeyFile
 }
 
 function Save-State($s) { $s | ConvertTo-Json -Depth 6 | Set-Content -Path $StateFile -Encoding ASCII }
@@ -190,6 +201,7 @@ function Wait-Ssh([string]$ip) {
 # --- Cleanup: everything tagged Project=vt-bench in the region ------------------------------------
 function Invoke-Cleanup {
   Say "Cleaning up all '$Tag' resources in $script:Region ..."
+  $left = @()
   $res = Invoke-Aws @('ec2', 'describe-instances', '--filters', "Name=tag:Project,Values=$Tag",
                'Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down')
   $ids = @($res.Reservations | ForEach-Object { $_.Instances } | ForEach-Object { $_.InstanceId })
@@ -206,19 +218,27 @@ function Invoke-Cleanup {
       if ($LASTEXITCODE -eq 0) { break }
       Start-Sleep -Seconds 10
     }
+    if ($LASTEXITCODE -ne 0) { $left += "security group $($g.GroupId)" }
   }
   $pgs = Invoke-Aws @('ec2', 'describe-placement-groups', '--filters', "Name=tag:Project,Values=$Tag")
   foreach ($g in @($pgs.PlacementGroups)) {
     Say "  deleting placement group $($g.GroupName)"
     Invoke-Aws @('ec2', 'delete-placement-group', '--group-name', $g.GroupName) -AllowFail | Out-Null
+    if ($LASTEXITCODE -ne 0) { $left += "placement group $($g.GroupName)" }
   }
   $keys = Invoke-Aws @('ec2', 'describe-key-pairs', '--filters', "Name=tag:Project,Values=$Tag")
   foreach ($k in @($keys.KeyPairs)) {
     Say "  deleting key pair $($k.KeyName)"
-    Invoke-Aws @('ec2', 'delete-key-pair', '--key-id', $k.KeyPairId) -AllowFail | Out-Null
+    Invoke-Aws @('ec2', 'delete-key-pair', '--key-pair-id', $k.KeyPairId) -AllowFail | Out-Null
+    if ($LASTEXITCODE -ne 0) { $left += "key pair $($k.KeyName)" }
   }
-  Remove-Item -Force -ErrorAction SilentlyContinue $StateFile, $KeyFile, $KnownHosts, (Join-Path $StateDir 'repo.tgz')
-  Say 'Cleanup done: no vt-bench instances, disks, security groups, placement groups or keys are left.'
+  Remove-KeyFile
+  Remove-Item -Force -ErrorAction SilentlyContinue $StateFile, $KnownHosts, (Join-Path $StateDir 'repo.tgz')
+  if ($left.Count) {
+    Write-Host "Cleanup could not delete: $($left -join ', '). Instances are gone; delete these in the EC2 console (they cost nothing)." -ForegroundColor Yellow
+  } else {
+    Say 'Cleanup done: no vt-bench instances, disks, security groups, placement groups or keys are left.'
+  }
 }
 
 # --- Start -------------------------------------------------------------------------------------------
@@ -264,7 +284,7 @@ function Invoke-Start {
     $keyName = "$Tag-$runId"
     $kp = Invoke-Aws @('ec2', 'create-key-pair', '--key-name', $keyName, '--key-type', 'ed25519',
                 '--tag-specifications', "ResourceType=key-pair,Tags=[{Key=Project,Value=$Tag}]")
-    Remove-Item -Force -ErrorAction SilentlyContinue $KeyFile
+    Remove-KeyFile
     [IO.File]::WriteAllText($KeyFile, ($kp.KeyMaterial -replace "`r", '') + "`n", (New-Object Text.UTF8Encoding $false))
     Protect-KeyFile
     Remove-Item -Force -ErrorAction SilentlyContinue $KnownHosts
@@ -339,7 +359,7 @@ function Invoke-Start {
         ScpTo $h.Ip $tgz 'repo.tgz'
         ScpTo $h.Ip $envFile 'matrix.env'
         # Unpack, and strip CRLF from text files in case the Windows checkout converted them.
-        Invoke-Ssh $h.Ip ("rm -rf ~/bench && mkdir ~/bench && tar -xzf repo.tgz -C ~/bench && rm repo.tgz && " +
+        Invoke-Ssh $h.Ip ("rm -rf ~/bench && mkdir ~/bench && tar -xzf repo.tgz -C ~/bench --warning=no-unknown-keyword && rm repo.tgz && " +
                    "grep -rlIZ --exclude-dir=.git `$'\r' ~/bench ~/matrix.env | xargs -0 -r sed -i 's/\r`$//'") | Out-Null
         $log = Join-Path $StateDir "setup-$($h.Role)-$($e.Pair).log"
         $procs += [pscustomobject]@{ Name = "$($h.Role) $($e.Pair)"; Log = $log
