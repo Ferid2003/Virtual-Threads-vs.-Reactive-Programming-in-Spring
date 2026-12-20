@@ -6,7 +6,7 @@ Per run (one measured window):
   latency p50/p95/p99/p99.9 (ms, all requests incl. failures), throughput (completed req/s),
   error rate (non-2xx/3xx or timeout), dropped rate (iterations k6 could not start = target fell behind),
   app CPU (cores and fraction of the limit, from cgroup usage_usec), CPU throttling, app memory (cgroup peak),
-  JVM heap used and GC pause time (from the Prometheus snapshots), stub/DB CPU (to show they weren't the bottleneck).
+  JVM heap used and GC pause time (from the Prometheus snapshots), stub/DB/k6 CPU (to show they weren't the bottleneck).
 Per config: mean over repetitions with a two-sided 95% Student-t confidence interval (runs are the samples).
 """
 import csv
@@ -55,6 +55,11 @@ def run_metrics(run_dir):
     reqs = k6["http_reqs"]["count"]
     dropped = k6.get("dropped_iterations", {}).get("count", 0)
     pa, pb = run_dir / "prometheus-after.txt", run_dir / "prometheus-before.txt"
+    k6cpu = run_dir / "k6-cpu.txt"  # "user sys elapsed" from /usr/bin/time; absent in older runs
+    k6_cores = float("nan")
+    if k6cpu.exists():
+        user, sys_, elapsed = map(float, k6cpu.read_text().split()[-3:])
+        k6_cores = (user + sys_) / elapsed if elapsed else float("nan")
     return {
         **{k: cfg[k] for k in KEYS}, "rep": cfg["rep"],
         "p50_ms": lat["p(50)"], "p95_ms": lat["p(95)"], "p99_ms": lat["p(99)"], "p999_ms": lat["p(99.9)"],
@@ -71,12 +76,13 @@ def run_metrics(run_dir):
         "threads_live": prom_sum(pa, "jvm_threads_live_threads"),
         "stub_cpu_cores": cores["stub"],
         "db_cpu_cores": cores["db"],
+        "k6_cpu_cores": k6_cores,
     }
 
 
 METRICS = ["p50_ms", "p95_ms", "p99_ms", "p999_ms", "throughput_rps", "error_rate", "dropped_rate",
            "app_cpu_cores", "app_cpu_util", "app_throttled_s", "app_mem_peak_mb", "app_mem_mb", "heap_used_mb",
-           "gc_pause_s", "threads_live", "stub_cpu_cores", "db_cpu_cores"]
+           "gc_pause_s", "threads_live", "stub_cpu_cores", "db_cpu_cores", "k6_cpu_cores"]
 
 
 def mean_ci(xs):

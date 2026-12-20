@@ -164,12 +164,17 @@ paper; `config.json` stores the kernel version and core count.
 images for every JDK (the JDKs come as `eclipse-temurin` images, nothing is installed on the host), runs
 `load/run.sh`, downloads `results/` and then terminates and deletes everything it created.
 
-Each **pair** is two `c7i.xlarge` instances (4 vCPUs, 8 GB) in one cluster placement group:
+Each **pair** is two instances in one cluster placement group:
 
-| Host | Runs | Pinning |
-|---|---|---|
-| `sut` | only the app variant under test (one container at a time) | `APP_CPUS` quota (1 or 2) |
-| `load` | Postgres, the stub, k6 and `load/run.sh` | Postgres 2 vCPUs (one physical core), stub 1, k6 1 |
+| Host | Instance | Runs | Pinning |
+|---|---|---|---|
+| `sut` | `c7i.xlarge` (4 vCPUs, 8 GB) | only the app variant under test (one container at a time) | `APP_CPUS` quota (1 or 2) |
+| `load` | `c7i.2xlarge` (8 vCPUs); `c7i.xlarge` for `pilot` | Postgres, the stub, k6 and `load/run.sh` | Postgres one physical core (2 vCPUs), stub 1 vCPU, k6 the rest (5 vCPUs) |
+
+The load host is bigger because k6 needs several cores to offer W2's 10,000+ req/s. Each run records k6's own CPU
+(`k6-cpu.txt`, `k6_cpu_cores` in `runs.csv`) next to `stub_cpu_cores` and `db_cpu_cores`, so you can show the load
+host was never the bottleneck. When the matrix ends, `analysis/analyze.py` runs on the load host, so
+`results/_analysis/` comes back with the results and your PC needs no Python.
 
 `load/run.sh` drives the app host's Docker over SSH (`SUT_DOCKER_HOST`), so this is the same matrix and the same
 result files as a local run. Each run's `config.json` records the app host's kernel and cores in `host` and the
@@ -183,9 +188,10 @@ profile; the per-run SSH key is written to `.aws-bench/` (git-ignored) and delet
 ```powershell
 # from the repository root, in PowerShell
 Set-ExecutionPolicy -Scope Process Bypass        # allow running the script in this window
-.\aws\bench.ps1 -Action plan -Preset paper -Pairs 2   # what would run, how long, how much; creates nothing
-.\aws\bench.ps1 -Preset pilot                         # ~1 h, under $1: check that everything works
-.\aws\bench.ps1 -Preset paper -Pairs 2                # the paper's matrix
+.\aws\bench.ps1 -Action plan -Preset paper   # what would run, how long, how much; creates nothing
+.\aws\bench.ps1 -Preset pilot                 # ~1 h, under $1: check that everything works
+.\aws\bench.ps1 -Preset calibrate             # ~3 h, ~$2.3: check that every rate ladder brackets its knee
+.\aws\bench.ps1 -Preset paper                 # the paper's matrix
 ```
 
 The default action `run` asks for confirmation, sets everything up (about 10 minutes), launches the matrix, then
@@ -200,24 +206,40 @@ on AWS. Afterwards:
 ```
 
 **Presets** (`-Matrix @{ KEY = 'value' }` overrides any `load/run.sh` variable, e.g.
-`-Matrix @{ RATES = '500 1000 2000 4000'; REPS = 6 }`):
+`-Matrix @{ RATES_W2_CPU2 = '3000 6000 9000 12000 15000'; REPS = 6 }`):
 
-| Preset | Matrix | Runs | Wall time, 1 pair | Wall time, 2 pairs | Cost |
-|---|---|---|---|---|---|
-| `pilot` | W1+W2 × 3 variants × JDK 25 × 2 CPUs × 500/1000/2000 req/s × 1 rep, 30 s warm-up + 60 s | 18 | ~0.8 h | (1 rep: 1 pair) | ~$0.85 |
-| `paper` | W1+W2 × 3 variants × JDK 21/25/27 × 1/2 CPUs × 500/1000/2000 req/s × 5 reps, 60 s + 120 s | 540 | ~33 h | ~20 h | ~$14.5 |
-| `full` | `paper` + W3 | 810 | ~49 h | ~29 h | ~$21 |
+| Preset | Matrix | Runs | Wall time, 1 pair | Cost |
+|---|---|---|---|---|
+| `pilot` | W1+W2 × 3 variants × JDK 25 × 2 CPUs × 500/1000/2000 req/s × 1 rep, 30 s warm-up + 60 s | 18 | ~0.8 h | ~$0.85 |
+| `calibrate` | W1+W2 × 3 variants × JDK 25 × 1/2 CPUs × the ladders below × 1 rep, 60 s + 60 s | 60 | ~2.8 h | ~$2.3 |
+| `paper` | W1+W2 × 3 variants × JDK 21/25/27 × 1/2 CPUs × the ladders below × 5 reps, 60 s + 60 s | 900 | ~39 h | ~$25.5 |
+| `full` | `paper` + W3 | 1350 | ~59 h | ~$38 |
 
-Costs assume on-demand `c7i.xlarge` at $0.21/h (eu-central-1; us-east-1 is ~$0.18/h) for both instances, plus the
-30 GB gp3 disks and ~5 GB of downloaded results. Pass `-PricePerHour` for your region's price; `-Action plan` prints
-the estimate for any combination. **Pairs split the repetitions** (with 2 pairs, pair 1 runs reps 1, 3, 5 and
-pair 2 runs reps 2, 4), so more pairs finish sooner for the same cost, and machine-to-machine variation ends up
-inside the confidence intervals instead of between variants. 2 pairs use 16 vCPUs, which is exactly the default
-on-demand quota for standard instances; `-Pairs 3` or more needs a higher quota.
+**Rate ladders.** One rate list for every workload would either miss W2's saturation point or spend most runs
+deep in W1's overload, so each workload and CPU limit has its own five-step ladder (`RATES_<W>_CPU<C>`,
+falling back to `RATES_<W>` and then `RATES` in `load/run.sh`):
 
-Before the full matrix, look at the pilot's `stub_cpu_cores`, `db_cpu_cores` and k6's `dropped_iterations` in
-`results/_analysis/runs.csv`: if the load host is saturated at 2000 req/s, pass `-LoadInstanceType c7i.2xlarge`
-(8 vCPUs, about 1.5× the cost) or lower `RATES`. If no variant saturates at 2000 req/s, raise `RATES`.
+| | 1 CPU | 2 CPUs |
+|---|---|---|
+| W1 (DB + 50 ms call) | 300 600 900 1200 1500 | 600 1200 1800 2400 3000 |
+| W2 (DB only) | 1500 3000 4500 6000 7500 | 2500 5000 7500 10000 12500 |
+| W3 (`full` only) | 500 1000 1500 2000 2500 | 1000 2000 3000 4000 5000 |
+
+They come from the pilot (JDK 25, 2 CPUs). On W1, MVC with platform threads and WebFlux both saturated at
+2000 req/s, throttled by the CPU quota (p99 ~340 ms, ~0.6 ms of CPU per request). On W2, no variant used half a
+core at 2000 req/s. The stub and Postgres stayed under 0.25 of a core throughout. `calibrate` runs one repetition
+of every ladder on JDK 25 to check that each curve's knee falls inside its ladder before the paper run; if one
+doesn't, shift that ladder with `-Matrix`. The measured window is 60 s: even the lowest rate gives 18,000 requests
+per run, enough for a stable p99, and repetitions (not longer windows) give the confidence intervals.
+
+Costs assume on-demand `c7i.xlarge` at $0.21/h (eu-central-1; us-east-1 is ~$0.18/h) and twice that for a
+`c7i.2xlarge`, plus the 30 GB gp3 disks and ~5 GB of downloaded results. Pass `-PricePerHour` for your region's
+`c7i.xlarge` price; `-Action plan` prints the estimate for any combination.
+
+**Pairs split the repetitions** (with 2 pairs, pair 1 runs reps 1, 3, 5 and pair 2 runs reps 2, 4), so more pairs
+finish sooner for the same cost, and machine-to-machine variation ends up inside the confidence intervals instead
+of between variants. One pair needs 12 vCPUs, within the default on-demand quota of 16 for standard instances;
+`-Pairs 2` (paper in ~24 h instead of ~39 h) needs 24, so request a quota increase in Service Quotas first.
 
 **Nothing keeps billing by accident:**
 - Any error while creating or setting up instances deletes everything before the script stops.
@@ -277,7 +299,7 @@ waves (min ≈66 ms, max ≈565 ms, no errors).
 - **Response framing.** Tomcat sends `Transfer-Encoding: chunked`, while Netty sends `Content-Length`. The body bytes are identical (enforced by `load/verify-identical.sh`); the framing adds a few bytes per response on MVC.
 - **HTTP client** (see above). The two clients also differ in internal threading: the JDK client runs a selector thread plus a small executor, while Reactor Netty shares WebFlux's event loops. MVC's connection permit is released when the response headers arrive; the ~100-byte body is read immediately afterwards.
 - **Response-timeout semantics** differ slightly between the clients (see table). With a 50 ms stub and a 10 s limit, neither should ever fire. A timeout would show up in the error rate.
-- **Co-located load generator.** k6 runs on the same host as the system under test. Pin it (`K6_CPUSET`) and check that `dropped_iterations` are caused by the target, not by k6: k6's own CPU should stay well below its cores.
+- **Load generator.** Locally, k6 runs on the same host as the system under test; on AWS it runs on the load host. Pin it (`K6_CPUSET`) and check that `dropped_iterations` are caused by the target, not by k6: `k6_cpu_cores` should stay well below the cores in `K6_CPUSET`.
 - **Measured window edges.** The cgroup snapshots also cover k6's ~1 s start-up and its graceful stop, so CPU averages are slightly diluted, by the same amount for every variant.
 - **Aggregation.** Each run's percentile is one sample, and CIs are taken across runs (n = `REPS`). With n = 5 the t-interval is wide (t = 2.78), so report n.
 - **Diagnostics overhead.** JFR (`default` settings, about 1%) and Micrometer are enabled in every variant, so the overhead is the same everywhere and not zero.

@@ -21,6 +21,8 @@ def fake_run(d, rep, p99, cpu_usec):
                      ("memory_peak", 2 * 2**20))])
     (d / "cgroup-before.txt").write_text(cg(1000.0, 0))
     (d / "cgroup-after.txt").write_text(cg(1010.0, cpu_usec))  # 10 s window
+    if rep == 1:
+        (d / "k6-cpu.txt").write_text("Command exited with non-zero status 99\n3.0 1.0 8.0\n")
     (d / "prometheus-before.txt").write_text('jvm_gc_pause_seconds_sum{gc="G1"} 1.0\n')
     (d / "prometheus-after.txt").write_text(
         '# HELP x\njvm_gc_pause_seconds_sum{gc="G1"} 1.5\n'
@@ -37,6 +39,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert r["app_cpu_cores"] == 1.0 and r["app_cpu_util"] == 0.5 and r["app_throttled_s"] == 1.0
     assert r["dropped_rate"] == 0.1 and r["heap_used_mb"] == 2.0 and r["app_mem_peak_mb"] == 2.0
     assert math.isclose(r["gc_pause_s"], 0.5) and r["threads_live"] == 30
+    assert r["k6_cpu_cores"] == 0.5 and math.isnan(runs[1]["k6_cpu_cores"])
 
     [s] = analyze.aggregate(runs)
     assert s["n"] == 2 and s["p99_ms"] == 11

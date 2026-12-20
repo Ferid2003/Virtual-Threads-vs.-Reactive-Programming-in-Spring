@@ -18,6 +18,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 : "${JDKS:=21 25 27}"
 : "${CPUS:=1 2 4}"
 : "${RATES:=500 1000 2000}"
+# Per-workload / per-CPU rate ladders override RATES, most specific first: RATES_W1_CPU2, then RATES_W1.
+# Each curve can then be sampled around its own saturation point (W2 saturates far above W1).
 : "${REPS:=5}"
 : "${REP_LIST:=}"       # explicit repetition numbers, e.g. "1 3 5" (splits one matrix across several host pairs)
 : "${WARMUP:=60}"       # seconds, same workload and rate as the measured window, results discarded
@@ -50,9 +52,13 @@ compose() { docker compose "${compose_files[@]}" "$@"; }           # Postgres an
 compose_app() { app_docker compose "${compose_files[@]}" "$@"; }   # the variant under test
 wait_http() { for _ in $(seq 120); do curl -sf -o /dev/null "$1" && return 0; sleep 1; done; return 1; }
 k6cmd=(k6); [[ -n $K6_CPUSET ]] && k6cmd=(taskset -c "$K6_CPUSET" k6)
+rates_for() { # workload cpus -> the rate ladder for that curve
+  local a="RATES_${1^^}_CPU$2" b="RATES_${1^^}"
+  echo "${!a:-${!b:-$RATES}}"
+}
 
 configs=()
-for w in $WORKLOADS; do for v in $VARIANTS; do for j in $JDKS; do for c in $CPUS; do for r in $RATES; do
+for w in $WORKLOADS; do for v in $VARIANTS; do for j in $JDKS; do for c in $CPUS; do for r in $(rates_for "$w" "$c"); do
   [[ -n ${PORT[$v]:-} && -f $ROOT/load/$w.js ]] || { echo "unknown variant/workload: $v/$w" >&2; exit 1; }
   configs+=("$w $v $j $c $r")
 done; done; done; done; done
@@ -134,7 +140,9 @@ run_one() { # workload variant jdk cpus rate rep
   snapshot before
   local raw=(); (( K6_RAW )) && raw=(--out "json=$dir/k6.json.gz")
   local rc=0
-  "${k6cmd[@]}" run "${k6env[@]}" -e "DURATION=${DURATION}s" --summary-export "$dir/k6-summary.tmp" "${raw[@]}" \
+  # k6's own CPU time (user sys elapsed, seconds), to show the load generator was not the bottleneck.
+  local timed=(); [[ -x /usr/bin/time ]] && timed=(/usr/bin/time -f '%U %S %e' -o "$dir/k6-cpu.txt")
+  "${timed[@]}" "${k6cmd[@]}" run "${k6env[@]}" -e "DURATION=${DURATION}s" --summary-export "$dir/k6-summary.tmp" "${raw[@]}" \
     "$ROOT/load/$w.js" > "$dir/k6.log" 2>&1 || rc=$?
   snapshot after
   echo "$rc" > "$dir/k6-exit-code"
