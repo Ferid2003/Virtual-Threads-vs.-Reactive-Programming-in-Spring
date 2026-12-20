@@ -39,7 +39,7 @@ param(
   [string]$Preset = 'pilot',
   # Overrides on top of the preset, e.g. @{ JDKS = '25'; REPS = 3 }. Keys are load/run.sh variables.
   [hashtable]$Matrix = @{},
-  [ValidateRange(1, 4)]
+  [ValidateRange(1, 10)]
   [int]$Pairs = 1,
   [string]$Region,
   [string]$InstanceType = 'c7i.xlarge',      # app host

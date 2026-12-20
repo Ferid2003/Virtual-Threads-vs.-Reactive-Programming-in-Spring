@@ -239,7 +239,7 @@ Costs assume on-demand `c7i.xlarge` at $0.21/h (eu-central-1; us-east-1 is ~$0.1
 **Pairs split the repetitions** (with 2 pairs, pair 1 runs reps 1, 3, 5 and pair 2 runs reps 2, 4), so more pairs
 finish sooner for the same cost, and machine-to-machine variation ends up inside the confidence intervals instead
 of between variants. One pair needs 12 vCPUs, within the default on-demand quota of 16 for standard instances;
-`-Pairs 2` (paper in ~24 h instead of ~39 h) needs 24, so request a quota increase in Service Quotas first.
+`-Pairs 2` (paper in ~24 h) needs 24 vCPUs, `-Pairs 3` (~16 h) 36 and `-Pairs 5` (~8 h, one repetition per pair) 60, so request a quota increase first (Service Quotas, Amazon EC2, "Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances" in your region).
 
 **Nothing keeps billing by accident:**
 - Any error while creating or setting up instances deletes everything before the script stops.
