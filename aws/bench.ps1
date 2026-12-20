@@ -35,7 +35,7 @@
 param(
   [ValidateSet('run', 'start', 'status', 'fetch', 'cleanup', 'plan')]
   [string]$Action = 'run',
-  [ValidateSet('pilot', 'paper', 'full')]
+  [ValidateSet('pilot', 'calibrate', 'paper', 'full')]
   [string]$Preset = 'pilot',
   # Overrides on top of the preset, e.g. @{ JDKS = '25'; REPS = 3 }. Keys are load/run.sh variables.
   [hashtable]$Matrix = @{},
@@ -43,8 +43,8 @@ param(
   [int]$Pairs = 1,
   [string]$Region,
   [string]$InstanceType = 'c7i.xlarge',      # app host
-  [string]$LoadInstanceType = 'c7i.xlarge',  # Postgres + stub + k6 host
-  [double]$PricePerHour = 0.21,              # USD per instance-hour, for the estimate only (c7i.xlarge: ~0.18 us-east-1, ~0.21 eu-central-1)
+  [string]$LoadInstanceType,                 # Postgres + stub + k6 host; default c7i.xlarge for pilot, else c7i.2xlarge
+  [double]$PricePerHour = 0.21,              # USD per hour of a c7i.xlarge, for the estimate only (~0.18 us-east-1, ~0.21 eu-central-1)
   [int]$GraceMinutes = 60,
   [int]$PollMinutes = 5,
   [switch]$Yes                               # do not ask for confirmation before creating instances
@@ -52,6 +52,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $env:AWS_PAGER = ''
+
+# k6 needs several cores to offer W2's 10,000+ req/s, so the full ladders use an 8-vCPU load host.
+if (-not $LoadInstanceType) { $LoadInstanceType = if ($Preset -eq 'pilot') { 'c7i.xlarge' } else { 'c7i.2xlarge' } }
 
 $Repo = Split-Path -Parent $PSScriptRoot
 $StateDir = Join-Path $Repo '.aws-bench'
@@ -63,17 +66,35 @@ $User = 'ubuntu'
 $OnWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or ((Get-Variable IsWindows -ErrorAction SilentlyContinue) -and $IsWindows)
 
 # --- Matrix ------------------------------------------------------------------------------------------
-$Presets = @{
-  # ~40 min of runs: does everything work, and where does each variant saturate?
-  pilot = [ordered]@{ WORKLOADS = 'w1 w2'; VARIANTS = 'mvc-platform mvc-virtual webflux'; JDKS = '25'; CPUS = '2'
-                      RATES = '500 1000 2000'; REPS = 1; WARMUP = 30; DURATION = 60; COOLDOWN = 5 }
-  # The paper's matrix: mixed I/O (W1) and DB-bound (W2), JDK 21/25/27, 1 and 2 CPUs, 5 repetitions.
-  paper = [ordered]@{ WORKLOADS = 'w1 w2'; VARIANTS = 'mvc-platform mvc-virtual webflux'; JDKS = '21 25 27'; CPUS = '1 2'
-                      RATES = '500 1000 2000'; REPS = 5; WARMUP = 60; DURATION = 120; COOLDOWN = 10 }
-  # paper + the mixed-traffic workload W3.
-  full  = [ordered]@{ WORKLOADS = 'w1 w2 w3'; VARIANTS = 'mvc-platform mvc-virtual webflux'; JDKS = '21 25 27'; CPUS = '1 2'
-                      RATES = '500 1000 2000'; REPS = 5; WARMUP = 60; DURATION = 120; COOLDOWN = 10 }
+# Rate ladders per workload and CPU limit (load/run.sh RATES_<W>_CPU<C>). Each ladder brackets that curve's
+# saturation point as measured in the pilot (eu-central-1, JDK 25, 2 CPUs): W1 saturates near 2000 req/s on
+# 2 CPUs (CPU-bound, ~0.6 ms CPU per request), W2 used under half a core at 2000 req/s (~0.1-0.13 ms per request).
+# The calibrate preset checks these brackets on 1 and 2 CPUs before the paper run.
+$Ladders = [ordered]@{
+  RATES_W1_CPU1 = '300 600 900 1200 1500'
+  RATES_W1_CPU2 = '600 1200 1800 2400 3000'
+  RATES_W2_CPU1 = '1500 3000 4500 6000 7500'
+  RATES_W2_CPU2 = '2500 5000 7500 10000 12500'
+  RATES_W3_CPU1 = '500 1000 1500 2000 2500'
+  RATES_W3_CPU2 = '1000 2000 3000 4000 5000'
 }
+$Variants = 'mvc-platform mvc-virtual webflux'
+$Presets = @{
+  # ~40 min of runs: does everything work end to end?
+  pilot     = [ordered]@{ WORKLOADS = 'w1 w2'; VARIANTS = $Variants; JDKS = '25'; CPUS = '2'
+                          RATES = '500 1000 2000'; REPS = 1; WARMUP = 30; DURATION = 60; COOLDOWN = 5 }
+  # ~2.6 h: one repetition of the paper's ladders on JDK 25, to confirm each ladder brackets its knee.
+  calibrate = [ordered]@{ WORKLOADS = 'w1 w2'; VARIANTS = $Variants; JDKS = '25'; CPUS = '1 2'
+                          REPS = 1; WARMUP = 60; DURATION = 60; COOLDOWN = 10 }
+  # The paper's matrix: mixed I/O (W1) and DB-bound (W2), JDK 21/25/27, 1 and 2 CPUs, 5 rates each, 5 repetitions.
+  # 60 s measured windows hold 18,000+ requests at the lowest rate, enough for a stable p99 per run.
+  paper     = [ordered]@{ WORKLOADS = 'w1 w2'; VARIANTS = $Variants; JDKS = '21 25 27'; CPUS = '1 2'
+                          REPS = 5; WARMUP = 60; DURATION = 60; COOLDOWN = 10 }
+  # paper + the mixed-traffic workload W3.
+  full      = [ordered]@{ WORKLOADS = 'w1 w2 w3'; VARIANTS = $Variants; JDKS = '21 25 27'; CPUS = '1 2'
+                          REPS = 5; WARMUP = 60; DURATION = 60; COOLDOWN = 10 }
+}
+foreach ($p in 'calibrate', 'paper', 'full') { foreach ($k in $Ladders.Keys) { $Presets[$p][$k] = $Ladders[$k] } }
 $AllowedVars = 'WORKLOADS', 'VARIANTS', 'JDKS', 'CPUS', 'RATES', 'REPS', 'WARMUP', 'DURATION', 'COOLDOWN',
                'SHUFFLE', 'K6_RAW', 'STUB_DELAY_MS', 'APP_MEM', 'JVM_HEAP', 'DB_MEM'
 
@@ -81,7 +102,7 @@ function Get-MatrixVars {
   $m = [ordered]@{}
   foreach ($k in $Presets[$Preset].Keys) { $m[$k] = [string]$Presets[$Preset][$k] }
   foreach ($k in $Matrix.Keys) {
-    if ($AllowedVars -notcontains $k) { throw "Unknown matrix variable '$k'. Allowed: $($AllowedVars -join ', ')" }
+    if ($AllowedVars -notcontains $k -and $k -notmatch '^RATES_W\d+(_CPU\d+)?$') { throw "Unknown matrix variable '$k'. Allowed: $($AllowedVars -join ', ')" }
     if ([string]$Matrix[$k] -notmatch '^[A-Za-z0-9 ._-]+$') { throw "Bad value for ${k}: '$($Matrix[$k])'" }
     $m[$k] = [string]$Matrix[$k]
   }
@@ -94,18 +115,35 @@ function Get-RepsForPair($m, [int]$pair) {
   @(1..[int]$m.REPS | Where-Object { ($_ - 1) % $Pairs -eq ($pair - 1) })
 }
 
+# Same lookup as load/run.sh: RATES_<W>_CPU<C>, then RATES_<W>, then RATES.
+function Get-Rates($m, [string]$w, [string]$c) {
+  foreach ($k in "RATES_$($w.ToUpper())_CPU$c", "RATES_$($w.ToUpper())", 'RATES') {
+    if ($m.Contains($k) -and $m[$k]) { return $m[$k] }
+  }
+  '500 1000 2000'
+}
+
+# Price relative to an xlarge (4 vCPUs) of the same family.
+function Get-SizeFactor([string]$type) {
+  $size = $type.Split('.')[1]
+  if ($size -eq 'large') { 0.5 } elseif ($size -eq 'xlarge') { 1 } elseif ($size -match '^(\d+)xlarge$') { [int]$Matches[1] } else { 1 }
+}
+
 function Get-Estimate($m) {
-  $configs = 1
-  foreach ($k in 'WORKLOADS', 'VARIANTS', 'JDKS', 'CPUS', 'RATES') { $configs *= (Get-Words $m[$k]).Count }
+  $configs = 0
+  foreach ($w in Get-Words $m.WORKLOADS) { foreach ($c in Get-Words $m.CPUS) { $configs += (Get-Words (Get-Rates $m $w $c)).Count } }
+  $configs *= (Get-Words $m.VARIANTS).Count * (Get-Words $m.JDKS).Count
   $perRun = [int]$m.WARMUP + [int]$m.DURATION + [int]$m.COOLDOWN + 25   # same formula as load/run.sh
   $setupH = 0.15 + 0.08 * (Get-Words $m.JDKS).Count                    # boot, Docker, image builds
   $pairHours = @(foreach ($p in 1..$Pairs) { $setupH + $configs * (Get-RepsForPair $m $p).Count * $perRun / 3600 })
-  $instHours = 2 * ($pairHours | Measure-Object -Sum).Sum
+  $pairPrice = $PricePerHour * ((Get-SizeFactor $InstanceType) + (Get-SizeFactor $LoadInstanceType))
+  $pairHoursSum = ($pairHours | Measure-Object -Sum).Sum
   [pscustomobject]@{
     Configs   = $configs
     Runs      = $configs * [int]$m.REPS
     WallHours = ($pairHours | Measure-Object -Maximum).Maximum
-    Cost      = $instHours * ($PricePerHour + 30 * 0.08 / 730) + 0.5  # + 30 GB gp3 disk each, + ~5 GB download
+    Cost      = $pairHoursSum * ($pairPrice + 2 * 30 * 0.08 / 730) + 0.5  # + 30 GB gp3 disk each, + ~5 GB download
+    VCpus     = $Pairs * 4 * ((Get-SizeFactor $InstanceType) + (Get-SizeFactor $LoadInstanceType))
   }
 }
 
@@ -468,10 +506,12 @@ function Invoke-Fetch([switch]$Force) {
 
 function Show-Plan($m, $est) {
   Write-Host "Preset '$Preset' in $script:Region, $Pairs pair(s) of $InstanceType (app) + $LoadInstanceType (load):"
-  foreach ($k in $m.Keys) { Write-Host ("  {0,-9} {1}" -f $k, $m[$k]) }
+  foreach ($k in $m.Keys) { Write-Host ("  {0,-13} {1}" -f $k, $m[$k]) }
   for ($p = 1; $p -le $Pairs; $p++) { Write-Host "  pair $p runs repetitions $((Get-RepsForPair $m $p) -join ', ')" }
-  Write-Host ("  {0} configs, {1} runs; about {2:N1} h wall time; estimated cost about `${3:N2} at `${4}/instance-hour" -f `
+  Write-Host ("  {0} configs, {1} runs; about {2:N1} h wall time; estimated cost about `${3:N2} (c7i.xlarge at `${4}/h)" -f `
     $est.Configs, $est.Runs, $est.WallHours, $est.Cost, $PricePerHour)
+  Write-Host "  needs $($est.VCpus) vCPUs of on-demand standard-instance quota"
+  if ($est.VCpus -gt 16) { Write-Host '  (more than the default quota of 16: request an increase in Service Quotas first)' -ForegroundColor Yellow }
 }
 
 # --- Main --------------------------------------------------------------------------------------------

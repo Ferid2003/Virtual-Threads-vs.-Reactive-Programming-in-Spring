@@ -15,7 +15,7 @@ cloud-init status --wait >/dev/null 2>&1 || true
 sudo systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
 
 apt update
-apt install -y jq curl ca-certificates gnupg git
+apt install -y jq curl ca-certificates gnupg git time python3-venv
 command -v docker >/dev/null || curl -fsSL https://get.docker.com | sudo sh >/dev/null
 sudo usermod -aG docker "$USER"
 

@@ -12,18 +12,22 @@ B=$HOME/bench STATUS=$HOME/campaign.status LOG=$HOME/campaign.log
 source "$HOME/matrix.env"
 : "${GRACE_MIN:=60}"
 
-# Pin Postgres, the stub and k6 to separate cores (SMT siblings stay together): half the cores for
-# Postgres, the rest split between the stub and k6. On a 4-vCPU host: DB 2 vCPUs, stub 1, k6 1.
+# Pin Postgres, the stub and k6 to separate vCPUs (SMT siblings stay together where it matters):
+#   Postgres  the first physical core (2 vCPUs; the pilot peaked at 0.2 of a core at 2000 req/s)
+#   stub      one vCPU of the second core (the pilot peaked at 0.22 of a core)
+#   k6        everything else: 1 vCPU on a 4-vCPU host, 5 vCPUs on an 8-vCPU host
 cpusets() {
-  local -a cores=() rest=(); local c ncores half db=""
-  mapfile -t cores < <(lscpu -p=CORE | grep -v '^#' | sort -un)
-  ncores=${#cores[@]}; half=$(( ncores > 1 ? ncores / 2 : 1 ))
-  for c in "${cores[@]:0:half}"; do db+="$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, -v c="$c" '$2==c{printf "%s,",$1}')"; done
-  for c in "${cores[@]:half}"; do mapfile -t -O "${#rest[@]}" rest < <(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, -v c="$c" '$2==c{print $1}'); done
+  local -a rows=() cores=() db=() rest=()
+  mapfile -t rows < <(lscpu -p=CPU,CORE | grep -v '^#')
+  mapfile -t cores < <(printf '%s\n' "${rows[@]}" | cut -d, -f2 | sort -un)
+  (( ${#cores[@]} >= 2 )) || { echo "need at least 2 physical cores on the load host" >&2; exit 1; }
+  local r
+  for r in "${rows[@]}"; do
+    if [[ ${r#*,} == "${cores[0]}" ]]; then db+=("${r%,*}"); else rest+=("${r%,*}"); fi
+  done
   (( ${#rest[@]} >= 2 )) || { echo "need at least 4 vCPUs on the load host" >&2; exit 1; }
-  local ns=$(( ${#rest[@]} / 2 ))
-  DB_CPUSET=${db%,} STUB_CPUSET=$(IFS=,; echo "${rest[*]:0:ns}") K6_CPUSET=$(IFS=,; echo "${rest[*]:ns}")
-  DB_CPUS=$(tr ',' '\n' <<<"$DB_CPUSET" | wc -l) STUB_CPUS=$ns
+  DB_CPUSET=$(IFS=,; echo "${db[*]}") STUB_CPUSET=${rest[0]} K6_CPUSET=$(IFS=,; echo "${rest[*]:1}")
+  DB_CPUS=${#db[@]} STUB_CPUS=1
   export DB_CPUSET STUB_CPUSET K6_CPUSET DB_CPUS STUB_CPUS
 }
 
@@ -67,6 +71,9 @@ _run)
   source "$HOME/hosts.env"
   ulimit -n 1048576 2>/dev/null || ulimit -n 65535 || true
   rc=0; bash "$B/load/run.sh" || rc=$?
+  # Analyse here, so results/_analysis comes back with the results (no Python needed on your PC).
+  ( python3 -m venv "$HOME/venv" && "$HOME/venv/bin/pip" install -q -r "$B/analysis/requirements.txt" \
+    && "$HOME/venv/bin/python" "$B/analysis/analyze.py" ) || echo "analysis failed (results are still complete)"
   echo "done $rc $(date -Is)" > "$STATUS"
   echo "matrix finished with exit code $rc; shutting down the app host, this host in $GRACE_MIN min"
   ssh -o BatchMode=yes sut 'sudo shutdown -h now' || true
