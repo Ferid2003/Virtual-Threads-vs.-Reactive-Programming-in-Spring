@@ -1,0 +1,7 @@
+# Only <service>/pom.xml and <service>/src are copied into images; keep the build context small
+# (it is sent over SSH in two-host mode).
+.git
+results
+.aws-bench
+analysis
+**/target

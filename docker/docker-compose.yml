@@ -11,8 +11,9 @@ x-app: &app
     postgres: { condition: service_healthy }
     stub-service: { condition: service_started }
   environment: &app-env
-    DB_HOST: postgres
-    STUB_URL: http://stub-service:8090
+    # Overridden by load/run.sh in two-host mode, where the app runs on another machine.
+    DB_HOST: ${DB_HOST:-postgres}
+    STUB_URL: ${STUB_URL:-http://stub-service:8090}
     # Settings under test. G1 is pinned because ergonomics would pick SerialGC at 1 CPU / <1792 MB.
     JAVA_TOOL_OPTIONS: -Xms${JVM_HEAP} -Xmx${JVM_HEAP} -XX:+UseG1GC
     # Diagnostics only, written to the mounted results folder. Kept separate so load/run.sh can probe
