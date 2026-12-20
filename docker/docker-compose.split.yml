@@ -1,0 +1,5 @@
+# Two-host mode (load/run.sh with SUT_DOCKER_HOST, used by aws/bench.ps1): the app under test runs on another
+# machine, so Postgres must be reachable from outside this host. The stub already publishes 8090.
+services:
+  postgres:
+    ports: ["5432:5432"]

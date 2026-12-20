@@ -28,6 +28,7 @@ test), and the request timeout is 10 s (`TIMEOUT`).
 mvc-service/  webflux-service/  stub-service/   Spring Boot 4.2 apps (one Java file each)
 docker/       Dockerfile (SERVICE, JDK build args), docker-compose.yml, .env (limits), postgres/init.sql
 load/         w1.js w2.js w3.js lib.js (workloads), smoke.js, verify-identical.sh, run.sh (benchmark matrix)
+aws/          bench.ps1 (create EC2 hosts, run the matrix, fetch results, delete everything), remote/ (host scripts)
 analysis/     analyze.py (stats + charts), test_analyze.py, requirements.txt
 results/      created by run.sh (git-ignored)
 ```
@@ -156,6 +157,80 @@ With `APP_CPUSET=0-3` and `CPUS=1`, the app may run on any of the 4 cores but is
 the quota; the JVM sees 1 processor. Copy the results back with
 `rsync -a vps:bench/results/ results/` and analyse locally. Record the instance type, region and kernel in the
 paper; `config.json` stores the kernel version and core count.
+
+## Run on AWS (scripted, from Windows)
+
+`aws/bench.ps1` does the whole thing unattended: it creates the EC2 instances, installs Docker and k6, builds the
+images for every JDK (the JDKs come as `eclipse-temurin` images, nothing is installed on the host), runs
+`load/run.sh`, downloads `results/` and then terminates and deletes everything it created.
+
+Each **pair** is two `c7i.xlarge` instances (4 vCPUs, 8 GB) in one cluster placement group:
+
+| Host | Runs | Pinning |
+|---|---|---|
+| `sut` | only the app variant under test (one container at a time) | `APP_CPUS` quota (1 or 2) |
+| `load` | Postgres, the stub, k6 and `load/run.sh` | Postgres 2 vCPUs (one physical core), stub 1, k6 1 |
+
+`load/run.sh` drives the app host's Docker over SSH (`SUT_DOCKER_HOST`), so this is the same matrix and the same
+result files as a local run. Each run's `config.json` records the app host's kernel and cores in `host` and the
+load host in `load_host`, and `results/_aws/` keeps `lscpu` output for both machines and the instance ids.
+
+**Requirements on your PC:** AWS CLI v2 (`aws configure` done, region set), Windows 10/11 with the built-in
+OpenSSH client (`ssh`, `scp`) and `tar`. Windows PowerShell 5.1 or PowerShell 7 both work, as does `pwsh` on
+macOS/Linux. The IAM user needs EC2 permissions only (`AmazonEC2FullAccess`). Credentials stay in your AWS CLI
+profile; the per-run SSH key is written to `.aws-bench/` (git-ignored) and deleted at the end.
+
+```powershell
+# from the repository root, in PowerShell
+Set-ExecutionPolicy -Scope Process Bypass        # allow running the script in this window
+.\aws\bench.ps1 -Action plan -Preset paper -Pairs 2   # what would run, how long, how much; creates nothing
+.\aws\bench.ps1 -Preset pilot                         # ~1 h, under $1: check that everything works
+.\aws\bench.ps1 -Preset paper -Pairs 2                # the paper's matrix
+```
+
+The default action `run` asks for confirmation, sets everything up (about 10 minutes), launches the matrix, then
+prints progress every 5 minutes until it is done, downloads the results into `results/` and deletes everything.
+You can close the window or put the PC to sleep at any point after "Benchmark launched": the matrix keeps running
+on AWS. Afterwards:
+
+```powershell
+.\aws\bench.ps1 -Action status    # progress of each pair
+.\aws\bench.ps1 -Action fetch     # once done: download results, then delete everything
+.\aws\bench.ps1 -Action cleanup   # abort: delete everything tagged Project=vt-bench in the region (results are lost)
+```
+
+**Presets** (`-Matrix @{ KEY = 'value' }` overrides any `load/run.sh` variable, e.g.
+`-Matrix @{ RATES = '500 1000 2000 4000'; REPS = 6 }`):
+
+| Preset | Matrix | Runs | Wall time, 1 pair | Wall time, 2 pairs | Cost |
+|---|---|---|---|---|---|
+| `pilot` | W1+W2 × 3 variants × JDK 25 × 2 CPUs × 500/1000/2000 req/s × 1 rep, 30 s warm-up + 60 s | 18 | ~0.8 h | (1 rep: 1 pair) | ~$0.85 |
+| `paper` | W1+W2 × 3 variants × JDK 21/25/27 × 1/2 CPUs × 500/1000/2000 req/s × 5 reps, 60 s + 120 s | 540 | ~33 h | ~20 h | ~$14.5 |
+| `full` | `paper` + W3 | 810 | ~49 h | ~29 h | ~$21 |
+
+Costs assume on-demand `c7i.xlarge` at $0.21/h (eu-central-1; us-east-1 is ~$0.18/h) for both instances, plus the
+30 GB gp3 disks and ~5 GB of downloaded results. Pass `-PricePerHour` for your region's price; `-Action plan` prints
+the estimate for any combination. **Pairs split the repetitions** (with 2 pairs, pair 1 runs reps 1, 3, 5 and
+pair 2 runs reps 2, 4), so more pairs finish sooner for the same cost, and machine-to-machine variation ends up
+inside the confidence intervals instead of between variants. 2 pairs use 16 vCPUs, which is exactly the default
+on-demand quota for standard instances; `-Pairs 3` or more needs a higher quota.
+
+Before the full matrix, look at the pilot's `stub_cpu_cores`, `db_cpu_cores` and k6's `dropped_iterations` in
+`results/_analysis/runs.csv`: if the load host is saturated at 2000 req/s, pass `-LoadInstanceType c7i.2xlarge`
+(8 vCPUs, about 1.5× the cost) or lower `RATES`. If no variant saturates at 2000 req/s, raise `RATES`.
+
+**Nothing keeps billing by accident:**
+- Any error while creating or setting up instances deletes everything before the script stops.
+- Every instance gets a shutdown timer at 1.3 × the estimated duration + 1 h. The app host terminates itself;
+  the load host *stops*, so its disk keeps the results until `fetch` or `cleanup` terminates it (a stopped
+  instance costs only its disk, about $2.4 per month).
+- When the matrix ends, the app host terminates itself at once and the load host stops 60 minutes later
+  (`-GraceMinutes`), unless the script has already fetched the results and terminated it.
+- `-Action cleanup` finds resources by tag, so it works even if `.aws-bench/state.json` is lost. Check the EC2
+  console (Instances, Volumes) once after your first run to confirm nothing is left.
+
+Spot instances would cost about a third, but an interruption would kill a run halfway, so the script uses
+on-demand.
 
 ## Fairness decisions
 
