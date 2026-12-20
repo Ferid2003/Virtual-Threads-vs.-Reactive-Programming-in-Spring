@@ -162,8 +162,19 @@ function Start-Ssh([string]$ip, [string]$cmd, [string]$log) {
 function Protect-KeyFile {
   if ($OnWindows) {
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    Invoke-Native 'icacls' @($KeyFile, '/inheritance:r', '/grant:r', "${me}:(R)") | Out-Null
+    # Only you, with full control: OpenSSH accepts it, and the file can still be deleted afterwards.
+    Invoke-Native 'icacls' @($KeyFile, '/inheritance:r', '/grant:r', "${me}:(F)") | Out-Null
   } else { chmod 600 $KeyFile }
+}
+
+# Deletes the local key, also one left read-only by an older version of this script.
+function Remove-KeyFile {
+  if (-not (Test-Path $KeyFile)) { return }
+  if ($OnWindows) {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    Invoke-Native 'icacls' @($KeyFile, '/grant:r', "${me}:(F)") -AllowFail | Out-Null
+  }
+  Remove-Item -Force $KeyFile
 }
 
 function Save-State($s) { $s | ConvertTo-Json -Depth 6 | Set-Content -Path $StateFile -Encoding ASCII }
@@ -221,7 +232,8 @@ function Invoke-Cleanup {
     Invoke-Aws @('ec2', 'delete-key-pair', '--key-pair-id', $k.KeyPairId) -AllowFail | Out-Null
     if ($LASTEXITCODE -ne 0) { $left += "key pair $($k.KeyName)" }
   }
-  Remove-Item -Force -ErrorAction SilentlyContinue $StateFile, $KeyFile, $KnownHosts, (Join-Path $StateDir 'repo.tgz')
+  Remove-KeyFile
+  Remove-Item -Force -ErrorAction SilentlyContinue $StateFile, $KnownHosts, (Join-Path $StateDir 'repo.tgz')
   if ($left.Count) {
     Write-Host "Cleanup could not delete: $($left -join ', '). Instances are gone; delete these in the EC2 console (they cost nothing)." -ForegroundColor Yellow
   } else {
@@ -272,7 +284,7 @@ function Invoke-Start {
     $keyName = "$Tag-$runId"
     $kp = Invoke-Aws @('ec2', 'create-key-pair', '--key-name', $keyName, '--key-type', 'ed25519',
                 '--tag-specifications', "ResourceType=key-pair,Tags=[{Key=Project,Value=$Tag}]")
-    Remove-Item -Force -ErrorAction SilentlyContinue $KeyFile
+    Remove-KeyFile
     [IO.File]::WriteAllText($KeyFile, ($kp.KeyMaterial -replace "`r", '') + "`n", (New-Object Text.UTF8Encoding $false))
     Protect-KeyFile
     Remove-Item -Force -ErrorAction SilentlyContinue $KnownHosts
