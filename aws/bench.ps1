@@ -39,7 +39,7 @@ param(
   [string]$Preset = 'pilot',
   # Overrides on top of the preset, e.g. @{ JDKS = '25'; REPS = 3 }. Keys are load/run.sh variables.
   [hashtable]$Matrix = @{},
-  [ValidateRange(1, 4)]
+  [ValidateRange(1, 10)]
   [int]$Pairs = 1,
   [string]$Region,
   [string]$InstanceType = 'c7i.xlarge',      # app host
@@ -66,14 +66,17 @@ $User = 'ubuntu'
 $OnWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or ((Get-Variable IsWindows -ErrorAction SilentlyContinue) -and $IsWindows)
 
 # --- Matrix ------------------------------------------------------------------------------------------
-# Rate ladders per workload and CPU limit (load/run.sh RATES_<W>_CPU<C>). Each ladder brackets that curve's
-# saturation point as measured in the pilot (eu-central-1, JDK 25, 2 CPUs): W1 saturates near 2000 req/s on
-# 2 CPUs (CPU-bound, ~0.6 ms CPU per request), W2 used under half a core at 2000 req/s (~0.1-0.13 ms per request).
-# The calibrate preset checks these brackets on 1 and 2 CPUs before the paper run.
+# Rate ladders per workload and CPU limit (load/run.sh RATES_<W>_CPU<C>), set from the calibrate run
+# (eu-central-1, JDK 25, 60 s warm-up). Where each variant started to drop requests:
+#   W1, 1 CPU:   platform 600-900, WebFlux 900-1200, virtual above 1500 (p99 rising)
+#   W1, 2 CPUs:  none up to 3000 (p99 rising at 3000; the app used ~1.5 cores, so the knee is near 4000)
+#   W2, 1 CPU:   platform and WebFlux 1500-3000, virtual 3000-4500
+#   W2, 2 CPUs:  platform 5000-7500, virtual and WebFlux 7500-10000
+# k6 peaked at 1.84 of its 5 vCPUs; the stub and Postgres stayed at or below 0.56 of a core.
 $Ladders = [ordered]@{
   RATES_W1_CPU1 = '300 600 900 1200 1500'
-  RATES_W1_CPU2 = '600 1200 1800 2400 3000'
-  RATES_W2_CPU1 = '1500 3000 4500 6000 7500'
+  RATES_W1_CPU2 = '1200 2400 3600 4800 6000'
+  RATES_W2_CPU1 = '1000 2000 3000 4000 5000'
   RATES_W2_CPU2 = '2500 5000 7500 10000 12500'
   RATES_W3_CPU1 = '500 1000 1500 2000 2500'
   RATES_W3_CPU2 = '1000 2000 3000 4000 5000'
@@ -178,14 +181,42 @@ function SshArgs([string]$ip) {
   @('-i', $KeyFile, '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$KnownHosts",
     '-o', 'LogLevel=ERROR', '-o', 'ServerAliveInterval=30', '-o', 'ConnectTimeout=15', '-o', 'BatchMode=yes', "$User@$ip")
 }
-function Invoke-Ssh([string]$ip, [string]$cmd, [switch]$AllowFail) { Invoke-Native 'ssh' ((SshArgs $ip) + $cmd) -AllowFail:$AllowFail }
+# Some ISPs rotate a home connection's public IP every few minutes. SSH is only open to the IPs this script
+# has added to the security group, so before retrying a failed SSH/SCP, add the current one.
+$script:SgId = $null
+function Grant-MyIp {
+  if (-not $script:SgId) { return }
+  try { $ip = Get-MyIp } catch { return }
+  $sg = (Invoke-Aws @('ec2', 'describe-security-groups', '--group-ids', $script:SgId) -AllowFail)
+  if (-not $sg) { return }
+  $cidrs = @($sg.SecurityGroups[0].IpPermissions | ForEach-Object { $_.IpRanges } | ForEach-Object { $_.CidrIp })
+  if ($cidrs -notcontains "$ip/32") {
+    Say "  allowing SSH from your current IP $ip"
+    Invoke-Aws @('ec2', 'authorize-security-group-ingress', '--group-id', $script:SgId, '--protocol', 'tcp',
+                 '--port', '22', '--cidr', "$ip/32") -AllowFail | Out-Null
+  }
+}
+function Invoke-Retry([scriptblock]$action, [string]$what) {
+  for ($i = 1; ; $i++) {
+    try { return & $action } catch {
+      if ($i -ge 4 -or "$_" -notmatch 'exit 255') { throw }  # 255 = ssh/scp could not connect
+      Say "  $what failed (attempt $i), retrying: $_"
+      Grant-MyIp
+      Start-Sleep -Seconds (5 * $i)
+    }
+  }
+}
+function Invoke-Ssh([string]$ip, [string]$cmd, [switch]$AllowFail) {
+  if ($AllowFail) { return Invoke-Native 'ssh' ((SshArgs $ip) + $cmd) -AllowFail }
+  Invoke-Retry { Invoke-Native 'ssh' ((SshArgs $ip) + $cmd) } "ssh to $ip"
+}
 function ScpTo([string]$ip, [string]$local, [string]$remote) {
-  Invoke-Native 'scp' @('-q', '-i', $KeyFile, '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$KnownHosts",
-                         '-o', 'LogLevel=ERROR', $local, "${User}@${ip}:$remote") | Out-Null
+  Invoke-Retry { Invoke-Native 'scp' @('-q', '-i', $KeyFile, '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$KnownHosts",
+                         '-o', 'LogLevel=ERROR', $local, "${User}@${ip}:$remote") | Out-Null } "upload to $ip"
 }
 function ScpFrom([string]$ip, [string]$remote, [string]$local) {
-  Invoke-Native 'scp' @('-q', '-i', $KeyFile, '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$KnownHosts",
-                         '-o', 'LogLevel=ERROR', "${User}@${ip}:$remote", $local) | Out-Null
+  Invoke-Retry { Invoke-Native 'scp' @('-q', '-i', $KeyFile, '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$KnownHosts",
+                         '-o', 'LogLevel=ERROR', "${User}@${ip}:$remote", $local) | Out-Null } "download from $ip"
 }
 
 # Starts ssh in the background with output to a log file; returns the process.
@@ -231,6 +262,7 @@ function Wait-Ssh([string]$ip) {
   for ($i = 0; $i -lt 40; $i++) {
     Invoke-Ssh $ip 'true' -AllowFail | Out-Null
     if ($LASTEXITCODE -eq 0) { return }
+    if ($i % 3 -eq 2) { Grant-MyIp }
     Start-Sleep -Seconds 10
   }
   throw "SSH to $ip did not come up within ~7 minutes"
@@ -249,7 +281,7 @@ function Invoke-Cleanup {
     Invoke-Native 'aws' (@('--region', $script:Region, 'ec2', 'wait', 'instance-terminated', '--instance-ids') + $ids) | Out-Null
   }
   $sgs = Invoke-Aws @('ec2', 'describe-security-groups', '--filters', "Name=tag:Project,Values=$Tag")
-  foreach ($g in @($sgs.SecurityGroups)) {
+  foreach ($g in @($sgs.SecurityGroups | Where-Object { $_ })) {
     Say "  deleting security group $($g.GroupId)"
     for ($i = 0; $i -lt 12; $i++) {  # network interfaces can take a minute to detach after termination
       Invoke-Aws @('ec2', 'delete-security-group', '--group-id', $g.GroupId) -AllowFail | Out-Null
@@ -259,13 +291,13 @@ function Invoke-Cleanup {
     if ($LASTEXITCODE -ne 0) { $left += "security group $($g.GroupId)" }
   }
   $pgs = Invoke-Aws @('ec2', 'describe-placement-groups', '--filters', "Name=tag:Project,Values=$Tag")
-  foreach ($g in @($pgs.PlacementGroups)) {
+  foreach ($g in @($pgs.PlacementGroups | Where-Object { $_ })) {
     Say "  deleting placement group $($g.GroupName)"
     Invoke-Aws @('ec2', 'delete-placement-group', '--group-name', $g.GroupName) -AllowFail | Out-Null
     if ($LASTEXITCODE -ne 0) { $left += "placement group $($g.GroupName)" }
   }
   $keys = Invoke-Aws @('ec2', 'describe-key-pairs', '--filters', "Name=tag:Project,Values=$Tag")
-  foreach ($k in @($keys.KeyPairs)) {
+  foreach ($k in @($keys.KeyPairs | Where-Object { $_ })) {
     Say "  deleting key pair $($k.KeyName)"
     Invoke-Aws @('ec2', 'delete-key-pair', '--key-pair-id', $k.KeyPairId) -AllowFail | Out-Null
     if ($LASTEXITCODE -ne 0) { $left += "key pair $($k.KeyName)" }
@@ -333,6 +365,7 @@ function Invoke-Start {
     $sg = Invoke-Aws @('ec2', 'create-security-group', '--group-name', "$Tag-$runId", '--description', 'vt-bench temporary',
                 '--vpc-id', $vpcId, '--tag-specifications', "ResourceType=security-group,Tags=[{Key=Project,Value=$Tag}]")
     $sgId = $sg.GroupId
+    $script:SgId = $sgId
     $myIp = Get-MyIp
     Invoke-Aws @('ec2', 'authorize-security-group-ingress', '--group-id', $sgId, '--protocol', 'tcp', '--port', '22',
           '--cidr', "$myIp/32") | Out-Null
@@ -443,7 +476,9 @@ function Update-PublicIps($state) {
     $l = Get-Instance $e.LoadId
     $e | Add-Member -Force NoteProperty LoadState $l.State.Name
     if ($l.PSObject.Properties['PublicIpAddress'] -and $l.PublicIpAddress) { $e.LoadPublic = $l.PublicIpAddress }
+    if ($l.SecurityGroups) { $script:SgId = $l.SecurityGroups[0].GroupId }
   }
+  Grant-MyIp
 }
 
 function Get-PairStatus($e) {
@@ -480,9 +515,6 @@ function Invoke-Fetch([switch]$Force) {
     Invoke-Native 'aws' (@('--region', $script:Region, 'ec2', 'wait', 'instance-stopped', '--instance-ids') + $stopped) | Out-Null
     Invoke-Aws (@('ec2', 'start-instances', '--instance-ids') + $stopped) | Out-Null
     Invoke-Native 'aws' (@('--region', $script:Region, 'ec2', 'wait', 'instance-running', '--instance-ids') + $stopped) | Out-Null
-    $sg = (Get-Instance $stopped[0]).SecurityGroups[0].GroupId
-    Invoke-Aws @('ec2', 'authorize-security-group-ingress', '--group-id', $sg, '--protocol', 'tcp', '--port', '22',
-          '--cidr', "$(Get-MyIp)/32") -AllowFail | Out-Null  # your IP may have changed; a duplicate rule just fails
     Update-PublicIps $state
   }
   $results = Join-Path $Repo 'results'

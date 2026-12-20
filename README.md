@@ -221,16 +221,25 @@ falling back to `RATES_<W>` and then `RATES` in `load/run.sh`):
 
 | | 1 CPU | 2 CPUs |
 |---|---|---|
-| W1 (DB + 50 ms call) | 300 600 900 1200 1500 | 600 1200 1800 2400 3000 |
-| W2 (DB only) | 1500 3000 4500 6000 7500 | 2500 5000 7500 10000 12500 |
+| W1 (DB + 50 ms call) | 300 600 900 1200 1500 | 1200 2400 3600 4800 6000 |
+| W2 (DB only) | 1000 2000 3000 4000 5000 | 2500 5000 7500 10000 12500 |
 | W3 (`full` only) | 500 1000 1500 2000 2500 | 1000 2000 3000 4000 5000 |
 
-They come from the pilot (JDK 25, 2 CPUs). On W1, MVC with platform threads and WebFlux both saturated at
-2000 req/s, throttled by the CPU quota (p99 ~340 ms, ~0.6 ms of CPU per request). On W2, no variant used half a
-core at 2000 req/s. The stub and Postgres stayed under 0.25 of a core throughout. `calibrate` runs one repetition
-of every ladder on JDK 25 to check that each curve's knee falls inside its ladder before the paper run; if one
-doesn't, shift that ladder with `-Matrix`. The measured window is 60 s: even the lowest rate gives 18,000 requests
-per run, enough for a stable p99, and repetitions (not longer windows) give the confidence intervals.
+They come from the `calibrate` run (eu-central-1, JDK 25, one repetition, 60 s warm-up). The rate at which each
+variant started dropping requests:
+
+| | 1 CPU | 2 CPUs |
+|---|---|---|
+| W1 | platform 600-900, WebFlux 900-1200, virtual above 1500 | none up to 3000 (app at ~1.5 cores, p99 rising) |
+| W2 | platform and WebFlux 1500-3000, virtual 3000-4500 | platform 5000-7500, virtual and WebFlux 7500-10000 |
+
+Every knee falls inside its ladder (W1 on 2 CPUs was extended to 6000). k6 peaked at 1.84 of its 5 vCPUs and the
+stub and Postgres at 0.56 of a core, so the environment was never the bottleneck. The earlier pilot (30 s warm-up)
+showed W1 saturating at 2000 req/s on 2 CPUs, with the app throttled for 20 of 60 s; with 60 s of warm-up it was
+throttled for under 2 s at 3000 req/s. The likely cause is JIT compilation still running after 30 s, so every
+preset except `pilot` warms up for 60 s. The measured window is 60 s: even the lowest rate
+gives 18,000 requests per run, enough for a stable p99, and repetitions (not longer windows) give the confidence
+intervals.
 
 Costs assume on-demand `c7i.xlarge` at $0.21/h (eu-central-1; us-east-1 is ~$0.18/h) and twice that for a
 `c7i.2xlarge`, plus the 30 GB gp3 disks and ~5 GB of downloaded results. Pass `-PricePerHour` for your region's
@@ -239,7 +248,7 @@ Costs assume on-demand `c7i.xlarge` at $0.21/h (eu-central-1; us-east-1 is ~$0.1
 **Pairs split the repetitions** (with 2 pairs, pair 1 runs reps 1, 3, 5 and pair 2 runs reps 2, 4), so more pairs
 finish sooner for the same cost, and machine-to-machine variation ends up inside the confidence intervals instead
 of between variants. One pair needs 12 vCPUs, within the default on-demand quota of 16 for standard instances;
-`-Pairs 2` (paper in ~24 h instead of ~39 h) needs 24, so request a quota increase in Service Quotas first.
+`-Pairs 2` (paper in ~24 h) needs 24 vCPUs, `-Pairs 3` (~16 h) 36 and `-Pairs 5` (~8 h, one repetition per pair) 60, so request a quota increase first (Service Quotas, Amazon EC2, "Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances" in your region).
 
 **Nothing keeps billing by accident:**
 - Any error while creating or setting up instances deletes everything before the script stops.
