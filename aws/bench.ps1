@@ -522,14 +522,31 @@ function Invoke-Fetch([switch]$Force) {
   foreach ($e in $state.Pairs) {
     Wait-Ssh $e.LoadPublic
     Invoke-Ssh $e.LoadPublic 'sudo shutdown -c 2>/dev/null; true' | Out-Null  # no shutdown mid-download
-    Say "Downloading results of pair $($e.Pair) ..."
-    Invoke-Ssh $e.LoadPublic ('cp ~/campaign.log ~/bench/results/_aws/campaign-$(hostname).log 2>/dev/null; ' +
-                       'tar -czf ~/results.tgz -C ~/bench results') | Out-Null
-    $local = Join-Path $StateDir "results-$($e.Pair).tgz"
-    ScpFrom $e.LoadPublic 'results.tgz' $local
-    Invoke-Native 'tar' @('-xzf', $local, '-C', $Repo) | Out-Null
-    Remove-Item $local
+    Invoke-Ssh $e.LoadPublic 'cp ~/campaign.log ~/bench/results/_aws/campaign-$(hostname).log 2>/dev/null; true' | Out-Null
   }
+  # Each pair analysed only its own repetitions. Gather every pair's runs on pair 1's load host (private network),
+  # analyse them all together there, and download one archive.
+  $first = $state.Pairs[0]
+  if ($state.Pairs.Count -gt 1) {
+    foreach ($e in @($state.Pairs | Select-Object -Skip 1)) {
+      Say "Copying the runs of pair $($e.Pair) to pair 1 ..."
+      $pull = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR -i ~/.ssh/bench_key ' +
+              "$User@$($e.LoadPrivate) " + "'tar -C ~/bench -cf - --exclude=results/_analysis results'" +
+              ' | tar -C ~/bench -xf -'
+      Invoke-Ssh $first.LoadPublic $pull | Out-Null
+    }
+    Say 'Analysing all repetitions together ...'
+    Invoke-Ssh $first.LoadPublic ('rm -rf ~/bench/results/_analysis && ( [ -x ~/venv/bin/python ] || ' +
+      '( python3 -m venv ~/venv && ~/venv/bin/pip install -q -r ~/bench/analysis/requirements.txt ) ) && ' +
+      '~/venv/bin/python ~/bench/analysis/analyze.py || echo analysis failed, the runs are complete') |
+      ForEach-Object { Say "  $_" }
+  }
+  Say 'Downloading the results ...'
+  Invoke-Ssh $first.LoadPublic 'tar -czf ~/results.tgz -C ~/bench results' | Out-Null
+  $local = Join-Path $StateDir 'results.tgz'
+  ScpFrom $first.LoadPublic 'results.tgz' $local
+  Invoke-Native 'tar' @('-xzf', $local, '-C', $Repo) | Out-Null
+  Remove-Item $local
   $state | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $results "_aws/run-$($state.RunId).json") -Encoding ASCII
   $n = @(Get-ChildItem -Path $results -Recurse -Filter k6-summary.json).Count
   Say "Results are in $results ($n finished runs in total)."
