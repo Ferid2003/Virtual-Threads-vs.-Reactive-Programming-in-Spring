@@ -173,8 +173,9 @@ Each **pair** is two instances in one cluster placement group:
 
 The load host is bigger because k6 needs several cores to offer W2's 10,000+ req/s. Each run records k6's own CPU
 (`k6-cpu.txt`, `k6_cpu_cores` in `runs.csv`) next to `stub_cpu_cores` and `db_cpu_cores`, so you can show the load
-host was never the bottleneck. When the matrix ends, `analysis/analyze.py` runs on the load host, so
-`results/_analysis/` comes back with the results and your PC needs no Python.
+host was never the bottleneck. On `fetch`, the other pairs' runs are copied to pair 1's load host over the private
+network and `analysis/analyze.py` runs there over all repetitions, so `results/_analysis/` comes back with the
+results and your PC needs no Python.
 
 `load/run.sh` drives the app host's Docker over SSH (`SUT_DOCKER_HOST`), so this is the same matrix and the same
 result files as a local run. Each run's `config.json` records the app host's kernel and cores in `host` and the
